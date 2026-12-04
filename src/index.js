@@ -477,25 +477,7 @@ fastify.all("/t/*", async (request, reply) => {
   }
 });
 
-    let size=0;
-    if(/text\/(html|css)/i.test(type)) {
-      const chunks=[];
-      for await(const chunk of upstream.body) {size+=chunk.length;if(size>PACIFIC_MAX)return reply.code(413).send("Response too large");chunks.push(Buffer.from(chunk));}
-      let body=Buffer.concat(chunks).toString("utf8");
-      if(/text\/html/i.test(type)) body=body.replace(/<(img|a|link|script|video|iframe|source)\b[^>]*>/gi,tag=>tag.replace(/(\s(?:src|href)\s*=\s*)(["'])(.*?)\2/gi,(m,p,q,v)=>p+q+rewrite(v,target)+q)).replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi,(m,a,b,c)=>a+css(b)+c);
-      else body=css(body);
-      if(Buffer.byteLength(body)>PACIFIC_MAX)return reply.code(413).send("Response too large");
-      return reply.code(upstream.status).type(type.split(";")[0]+"; charset=utf-8").send(body);
-    }
-    const limiter=new pacificStreams.Transform({transform(chunk,enc,cb){size+=chunk.length;cb(size>PACIFIC_MAX?Error("Response too large"):null,chunk);}});
-    const stream=pacificStreams.Readable.fromWeb(upstream.body);
-    stream.on("error",err=>limiter.destroy(err));
-    limiter.on("close",()=>stream.destroy());
-    return reply.code(upstream.status).header("Content-Type",type).send(stream.pipe(limiter));
-  } catch(err) {
-    return reply.code(err.name==="TimeoutError"||err.name==="AbortError"?504:502).send("Upstream unavailable");
-  }
-});
+
 
 fastify.setNotFoundHandler((res, reply) => {
 	return reply.code(404).type("text/html").sendFile("404.html");
