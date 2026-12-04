@@ -333,62 +333,150 @@ fastify.get("/api/tungtung-games",async(request,reply)=>{
 
 
 /* Pacific owned-origin reverse proxy. Fail closed until secrets are configured. */
+
 const pacificCrypto = await import("node:crypto");
 const pacificStreams = await import("node:stream");
-const PACIFIC_ORIGIN = "https://d23v15zp7t1vqk.cloudfront.net";
 const PACIFIC_PROXY = "https://pacifics-arcade-scramjet.onrender.com";
 const PACIFIC_MAX = 20 * 1024 * 1024;
+
 function pacificEqual(a,b) {
   const x=Buffer.from(a), y=Buffer.from(b);
   return x.length===y.length && pacificCrypto.timingSafeEqual(x,y);
 }
-function pacificAllowed(u) {
-  return u.origin===PACIFIC_ORIGIN && !u.username && !u.password;
-}
+
 fastify.all("/t/*", async (request, reply) => {
   const token=process.env.PROXY_TOKEN || "";
   const key=process.env.PROXY_SIGNING_KEY || "";
+
   reply.header("Cache-Control","no-store").header("Referrer-Policy","no-referrer");
+
   if(!token || !/^[a-f0-9]{64}$/i.test(key)) return reply.code(503).send("Proxy not configured");
+
   if(!["GET","HEAD"].includes(request.method)) return reply.header("Allow","GET, HEAD").code(405).send("Method not allowed");
+
   const parts=request.raw.url.split("?")[0].slice(3).split("/");
+
   if(!pacificEqual(parts.shift() || "",token)) return reply.code(403).send("Forbidden");
+
   const sign=(n,v)=>pacificCrypto.createHmac("sha256",Buffer.from(key,"hex")).update("h"+n+":"+v).digest("hex");
+
   let hop=0, encoded;
+
   if(parts.length===3 && /^h[0-9]+$/.test(parts[0])) {
-    hop=Number(parts[0].slice(1)); encoded=parts[2];
+    hop=Number(parts[0].slice(1));
+    encoded=parts[2];
+
     if(!Number.isSafeInteger(hop)||hop<1||!pacificEqual(parts[1],sign(hop,encoded))) return reply.code(403).send("Invalid signature");
+
     if(hop>5) return reply.code(421).send("Redirect limit");
+
   } else if(parts.length===1) encoded=parts[0];
+
   else return reply.code(403).send("Invalid path");
+
   let target;
-  try {target=new URL(decodeURIComponent(encoded)); if(!pacificAllowed(target)) throw Error();} catch {return reply.code(403).send("Destination not allowed");}
+
+  try {
+    target=new URL(decodeURIComponent(encoded));
+  } catch {
+    return reply.code(403).send("Invalid URL");
+  }
+
   const wrap=(u,n=0)=>{
     const v=encodeURIComponent(u.href);
     return PACIFIC_PROXY+"/t/"+token+"/"+(n?"h"+n+"/"+sign(n,v)+"/":"")+v;
   };
+
   const rewrite=(value,base)=>{
     if(!value.trim()||/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(value.trim())) return value;
-    try {const u=new URL(value,base);return pacificAllowed(u)?wrap(u):value;} catch {return value;}
+
+    try {
+      const u=new URL(value,base);
+      return wrap(u);
+    } catch {
+      return value;
+    }
   };
-  const css=(s)=>s.replace(/url\(\s*(?:(["'])(.*?)\1|([^)]*))\s*\)/gi,(m,q,a,b)=>'url("'+rewrite(a??b,target)+'")').replace(/(@import\s+)(["'])(.*?)\2/gi,(m,p,q,v)=>p+q+rewrite(v,target)+q);
+
+  const css=(s)=>s
+    .replace(/url\(\s*(?:(["'])(.*?)\1|([^)]*))\s*\)/gi,(m,q,a,b)=>'url("'+rewrite(a??b,target)+'")')
+    .replace(/(@import\s+)(["'])(.*?)\2/gi,(m,p,q,v)=>p+q+rewrite(v,target)+q);
+
   try {
-    const upstream=await fetch(target,{method:request.method,redirect:"manual",signal:AbortSignal.timeout(30000),headers:{Accept:request.headers.accept||"*/*"}});
+    const upstream=await fetch(target,{
+      method:request.method,
+      redirect:"manual",
+      signal:AbortSignal.timeout(30000),
+      headers:{
+        Accept:request.headers.accept||"*/*"
+      }
+    });
+
     const loc=upstream.headers.get("location");
+
     if(upstream.status>=300&&upstream.status<400&&loc) {
       await upstream.body?.cancel();
+
       const u=new URL(loc,target);
-      if(!pacificAllowed(u)) return reply.code(403).send("Redirect destination not allowed");
+
       if(hop>=5) return reply.code(421).send("Redirect limit");
+
       return reply.code(upstream.status).header("Location",wrap(u,hop+1)).send();
     }
-    if(Number(upstream.headers.get("content-length"))>PACIFIC_MAX) {await upstream.body?.cancel();return reply.code(413).send("Response too large");}
+
+    if(Number(upstream.headers.get("content-length"))>PACIFIC_MAX) {
+      await upstream.body?.cancel();
+      return reply.code(413).send("Response too large");
+    }
+
     const type=upstream.headers.get("content-type")||"application/octet-stream";
+
     if(request.method==="HEAD"||!upstream.body) return reply.code(upstream.status).header("Content-Type",type).send();
+
     // Preserve upstream security policy; never relay credentials or cookies.
     for(const name of ["content-security-policy","x-frame-options","cross-origin-resource-policy","content-disposition"]) {
-      const value=upstream.headers.get(name); if(value) reply.header(name,value);
+      const value=upstream.headers.get(name);
+      if(value) reply.header(name,value);
     }
+
+    // Stream body, rewriting HTML/CSS
+    const isHtml=type.includes("text/html");
+    const isCss=type.includes("text/css");
+
+    if(!isHtml && !isCss) {
+      reply.header("Content-Type",type);
+      reply.header("Content-Length",upstream.headers.get("content-length")||"");
+      return upstream.body.pipe(reply.raw);
+    }
+
+    const chunks=[];
+    for await(const chunk of upstream.body) {
+      chunks.push(chunk);
+      if(Buffer.concat(chunks).length>PACIFIC_MAX) {
+        reply.code(413).send("Response too large");
+        return;
+      }
+    }
+
+    let body=Buffer.concat(chunks).toString("utf8");
+
+    if(isHtml) {
+      body=body
+        .replace(/(href|src|poster|action|data-src|data-lazy-src)=(["'])(.*?)\2/gi,(m,attr,q,v)=>attr+"="+q+rewrite(v,target)+q)
+        .replace(/url\(\s*(?:(["'])(.*?)\1|([^)]*))\s*\)/gi,(m,q,a,b)=>'url("'+rewrite(a??b,target)+'")');
+    } else if(isCss) {
+      body=css(body);
+    }
+
+    reply.header("Content-Type",type);
+    return reply.send(body);
+
+  } catch(e) {
+    if(e.name==="TimeoutError") return reply.code(504).send("Upstream timeout");
+    return reply.code(502).send("Bad gateway");
+  }
+});
+
     let size=0;
     if(/text\/(html|css)/i.test(type)) {
       const chunks=[];
